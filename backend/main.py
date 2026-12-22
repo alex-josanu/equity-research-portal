@@ -252,9 +252,10 @@ async def unhandled_exception_handler(_request, exc: Exception):
         "error_type": type(exc).__name__,
         "message": str(exc),
     }
-    elapsed_ms = getattr(exc, "elapsed_ms", None)
-    if elapsed_ms is not None:
-        content["elapsed_ms"] = elapsed_ms
+    for attr in ("elapsed_ms", "db_target", "orig_type"):
+        val = getattr(exc, attr, None)
+        if val is not None:
+            content[attr] = val
     return JSONResponse(
         status_code=503 if is_timeout else 500,
         content=content,
@@ -308,14 +309,24 @@ def list_reports(
     except Exception as exc:
         elapsed_ms = int((time.perf_counter() - started) * 1000)
         is_timeout = isinstance(exc, TimeoutError) or "timeout" in type(exc).__name__.lower()
+        content: dict[str, Any] = {
+            "detail": f"{type(exc).__name__}: {exc}",
+            "error_type": type(exc).__name__,
+            "message": str(exc),
+            "elapsed_ms": elapsed_ms,
+        }
+        try:
+            from database import describe_database_target
+
+            content["db_target"] = describe_database_target()
+        except Exception:
+            pass
+        orig = getattr(exc, "orig", None)
+        if orig is not None:
+            content["orig_type"] = type(orig).__name__
         return JSONResponse(
             status_code=503 if is_timeout else 500,
-            content={
-                "detail": f"{type(exc).__name__}: {exc}",
-                "error_type": type(exc).__name__,
-                "message": str(exc),
-                "elapsed_ms": elapsed_ms,
-            },
+            content=content,
         )
 
     return [

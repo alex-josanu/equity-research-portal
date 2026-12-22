@@ -286,5 +286,32 @@ def test_list_reports_timeout_returns_fast_503_json(client_and_session):
     body = resp.json()
     assert body["error_type"] == "TimeoutError"
     assert isinstance(body["elapsed_ms"], int)
+    assert "db_target" in body
     assert "timed out" in body["message"].lower()
+
+
+def test_auto_create_tables_and_safe_target_diagnostics(monkeypatch):
+    import database
+
+    monkeypatch.setenv("VERCEL", "1")
+    monkeypatch.delenv("AUTO_CREATE_TABLES", raising=False)
+    assert database.should_auto_create_tables() is False
+
+    monkeypatch.setenv("AUTO_CREATE_TABLES", "true")
+    assert database.should_auto_create_tables() is True
+
+    monkeypatch.delenv("VERCEL", raising=False)
+    monkeypatch.delenv("VERCEL_ENV", raising=False)
+    monkeypatch.delenv("AUTO_CREATE_TABLES", raising=False)
+    assert database.should_auto_create_tables() is True
+
+    target = database.describe_database_target(
+        "postgresql://secretuser:secretpass@ep-cool-pooler.us-east-1.aws.neon.tech:5432/neondb?sslmode=require"
+    )
+    assert target["host"] == "ep-cool-pooler.us-east-1.aws.neon.tech"
+    assert target["port"] == 5432
+    assert target["database"] == "neondb"
+    assert target["sslmode"] == "require"
+    assert "secretuser" not in str(target)
+    assert "secretpass" not in str(target)
 

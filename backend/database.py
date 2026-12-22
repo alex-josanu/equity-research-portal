@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import logging
 import os
 import queue
 import threading
 import time
 from typing import Any, Callable, Dict, Generator, Optional, TypeVar
+from urllib.parse import parse_qs, urlparse
 
 from dotenv import load_dotenv
 from sqlalchemy import create_engine, text
@@ -13,6 +15,8 @@ from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 from sqlalchemy.pool import NullPool
 
 load_dotenv()
+
+logger = logging.getLogger(__name__)
 
 T = TypeVar("T")
 
@@ -67,6 +71,21 @@ def is_serverless() -> bool:
     return bool(os.getenv("VERCEL") or os.getenv("VERCEL_ENV"))
 
 
+def should_auto_create_tables() -> bool:
+    """
+    Control whether get_db() runs Base.metadata.create_all() automatically.
+    Defaults to False on Vercel serverless to avoid blocking request paths on Neon DDL/checks,
+    and True locally for zero-config SQLite development.
+    Override explicitly via AUTO_CREATE_TABLES=true|false.
+    """
+    raw = (os.getenv("AUTO_CREATE_TABLES") or "").strip().lower()
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    return not is_serverless()
+
+
 def get_database_url() -> str:
     """Resolve DATABASE_URL with postgres:// normalization and SQLite local fallback."""
     raw_url = (os.getenv("DATABASE_URL") or "").strip().strip('"').strip("'")
@@ -78,6 +97,44 @@ def get_database_url() -> str:
     if raw_url.startswith("postgres://"):
         return raw_url.replace("postgres://", "postgresql://", 1)
     return raw_url
+
+
+def describe_database_target(database_url: Optional[str] = None) -> Dict[str, Any]:
+    """Return non-secret connection details (scheme, host, port, db, sslmode) for diagnostics."""
+    url = database_url if database_url is not None else get_database_url()
+    if url.startswith("sqlite"):
+        return {"scheme": "sqlite", "host": "local", "database": url.split("sqlite:///")[-1]}
+    try:
+        parsed = urlparse(url)
+        query = parse_qs(parsed.query)
+        return {
+            "scheme": parsed.scheme,
+            "host": parsed.hostname,
+            "port": parsed.port,
+            "database": parsed.path.lstrip("/") or None,
+            "sslmode": query.get("sslmode", [None])[0],
+        }
+    except Exception:
+        return {"scheme": "unknown", "host": "unparseable"}
+
+
+def attach_db_diagnostics(exc: BaseException, elapsed_ms: Optional[int] = None) -> BaseException:
+    """Attach safe connection metadata (no credentials) and elapsed_ms to DB exceptions."""
+    target = describe_database_target()
+    setattr(exc, "db_target", target)
+    if elapsed_ms is not None:
+        setattr(exc, "elapsed_ms", elapsed_ms)
+    orig = getattr(exc, "orig", None)
+    if orig is not None:
+        setattr(exc, "orig_type", type(orig).__name__)
+    logger.warning(
+        "Database error (%s) target=%s elapsed_ms=%s: %s",
+        type(exc).__name__,
+        target,
+        elapsed_ms,
+        exc,
+    )
+    return exc
 
 
 def build_engine_kwargs(database_url: str, serverless: bool) -> Dict[str, Any]:
@@ -135,19 +192,28 @@ def get_session_local() -> sessionmaker[Session]:
     return _session_local
 
 
+def _is_missing_table_error(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    orig_name = type(getattr(exc, "orig", exc)).__name__.lower()
+    return (
+        "undefinedtable" in orig_name
+        or "does not exist" in msg
+        or "no such table" in msg
+    )
+
+
 def _ensure_tables() -> None:
     import models  # noqa: F401
 
     engine = get_engine()
-    # Fast-path: check if the table already exists with a lightweight SELECT to avoid
-    # unnecessary pg_catalog introspection and DDL locks on Neon cold starts.
     try:
         with engine.connect() as conn:
             conn.execute(text("SELECT 1 FROM reports LIMIT 1"))
             return
-    except Exception:
-        # Table may not exist yet (or SQLite just initialized); fall back to guarded create_all.
-        pass
+    except Exception as exc:
+        if not _is_missing_table_error(exc):
+            # Surface real DNS/SSL/auth/network errors instead of masking them with create_all().
+            raise
 
     is_pg = get_database_url().startswith("postgresql")
     if is_pg:
@@ -156,7 +222,6 @@ def _ensure_tables() -> None:
                 conn.execute(text("SET LOCAL statement_timeout = 7000"))
                 conn.execute(text("SET LOCAL lock_timeout = 5000"))
             except Exception:
-                # Some transaction poolers may restrict SET LOCAL; continue safely.
                 pass
             Base.metadata.create_all(bind=conn)
     else:
@@ -164,7 +229,7 @@ def _ensure_tables() -> None:
 
 
 def init_db() -> None:
-    """Lazily verify/create database tables once per process/container with a hard timeout."""
+    """Create database tables once per process/container with a hard timeout."""
     global _db_initialized
     if _db_initialized:
         return
@@ -180,14 +245,15 @@ def init_db() -> None:
             )
         except Exception as exc:
             elapsed_ms = int((time.perf_counter() - start) * 1000)
-            setattr(exc, "elapsed_ms", elapsed_ms)
+            attach_db_diagnostics(exc, elapsed_ms=elapsed_ms)
             raise
         _db_initialized = True
 
 
 def get_db() -> Generator[Session, None, None]:
     """FastAPI dependency yielding a database session per request."""
-    init_db()
+    if should_auto_create_tables():
+        init_db()
     db = get_session_local()()
     try:
         yield db
