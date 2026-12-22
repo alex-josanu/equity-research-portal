@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import math
 import os
+import queue
 import re
+import threading
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import pandas as pd
@@ -17,6 +19,7 @@ from schemas import (
 )
 
 TICKER_PATTERN = re.compile(r"^[A-Z0-9.\-\^]{1,12}$")
+YFINANCE_TIMEOUT_SECONDS = 12.0
 
 
 class TickerNotFoundError(ValueError):
@@ -25,6 +28,10 @@ class TickerNotFoundError(ValueError):
 
 class InvalidTickerError(ValueError):
     """Raised when a ticker symbol fails basic format validation."""
+
+
+class DataSourceTimeoutError(TimeoutError):
+    """Raised when fetching market data from yfinance exceeds the timeout."""
 
 
 def normalize_ticker(raw_ticker: str) -> str:
@@ -398,15 +405,7 @@ def build_financial_payload(
     )
 
 
-def fetch_and_calculate_financials(ticker: str) -> FinancialDataPayload:
-    """Fetch live financial statements via yfinance and compute deterministic tear sheet data."""
-    if os.getenv("VERCEL") or os.getenv("VERCEL_ENV"):
-        try:
-            yf.set_tz_cache_location("/tmp/py-yfinance")
-        except Exception:
-            pass
-
-    clean_ticker = normalize_ticker(ticker)
+def _fetch_yfinance_raw(clean_ticker: str) -> Tuple[dict, Optional[pd.DataFrame], Optional[pd.DataFrame], Optional[pd.DataFrame]]:
     yf_ticker = yf.Ticker(clean_ticker)
 
     try:
@@ -437,7 +436,39 @@ def fetch_and_calculate_financials(ticker: str) -> FinancialDataPayload:
     income_stmt = _safe_df(lambda: yf_ticker.income_stmt)
     balance_sheet = _safe_df(lambda: yf_ticker.balance_sheet)
     cash_flow = _safe_df(lambda: yf_ticker.cashflow)
+    return info, income_stmt, balance_sheet, cash_flow
 
+
+def fetch_and_calculate_financials(ticker: str) -> FinancialDataPayload:
+    """Fetch live financial statements via yfinance with a hard timeout and compute tear sheet data."""
+    if os.getenv("VERCEL") or os.getenv("VERCEL_ENV"):
+        try:
+            yf.set_tz_cache_location("/tmp/py-yfinance")
+        except Exception:
+            pass
+
+    clean_ticker = normalize_ticker(ticker)
+    result_queue: queue.Queue[Tuple[bool, Any]] = queue.Queue(maxsize=1)
+
+    def _worker() -> None:
+        try:
+            result_queue.put((True, _fetch_yfinance_raw(clean_ticker)))
+        except BaseException as exc:  # noqa: BLE001
+            result_queue.put((False, exc))
+
+    thread = threading.Thread(target=_worker, daemon=True)
+    thread.start()
+    try:
+        ok, payload = result_queue.get(timeout=YFINANCE_TIMEOUT_SECONDS)
+    except queue.Empty as exc:
+        raise DataSourceTimeoutError(
+            f"yfinance request for '{clean_ticker}' timed out after {YFINANCE_TIMEOUT_SECONDS:.0f}s."
+        ) from exc
+
+    if not ok:
+        raise payload
+
+    info, income_stmt, balance_sheet, cash_flow = payload
     return build_financial_payload(
         ticker=clean_ticker,
         info=info,

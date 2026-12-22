@@ -3,8 +3,11 @@ from __future__ import annotations
 import logging
 import math
 import os
+import queue
 import re
 import sys
+import threading
+import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import Any, List, Optional
@@ -27,7 +30,29 @@ load_dotenv()
 logger = logging.getLogger(__name__)
 
 REFRESH_COOLDOWN_SECONDS = 600  # 10 minutes
+DB_QUERY_TIMEOUT_SECONDS = 10.0
 _TICKER_PATTERN = re.compile(r"^[A-Z0-9.\-\^]{1,12}$")
+
+
+def _run_with_timeout(fn, timeout_seconds: float, label: str = "operation"):
+    result_queue: queue.Queue = queue.Queue(maxsize=1)
+
+    def _worker() -> None:
+        try:
+            result_queue.put((True, fn()))
+        except BaseException as exc:  # noqa: BLE001
+            result_queue.put((False, exc))
+
+    thread = threading.Thread(target=_worker, daemon=True)
+    thread.start()
+    try:
+        ok, payload = result_queue.get(timeout=timeout_seconds)
+    except queue.Empty as exc:
+        raise TimeoutError(f"{label} timed out after {timeout_seconds:.1f}s") from exc
+
+    if ok:
+        return payload
+    raise payload
 
 
 def utc_now() -> datetime:
@@ -126,6 +151,8 @@ def _generate_and_persist_report(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         if type(exc).__name__ == "TickerNotFoundError":
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+        if type(exc).__name__ == "DataSourceTimeoutError":
+            raise HTTPException(status_code=504, detail=str(exc)) from exc
         raise
 
     try:
@@ -219,13 +246,18 @@ app.add_middleware(
 async def unhandled_exception_handler(_request, exc: Exception):
     """Return structured JSON diagnostics instead of an opaque FUNCTION_INVOCATION_FAILED."""
     logger.exception("Unhandled backend exception: %s", exc)
+    is_timeout = isinstance(exc, TimeoutError) or "timeout" in type(exc).__name__.lower()
+    content: dict[str, Any] = {
+        "detail": f"{type(exc).__name__}: {exc}",
+        "error_type": type(exc).__name__,
+        "message": str(exc),
+    }
+    elapsed_ms = getattr(exc, "elapsed_ms", None)
+    if elapsed_ms is not None:
+        content["elapsed_ms"] = elapsed_ms
     return JSONResponse(
-        status_code=500,
-        content={
-            "detail": f"{type(exc).__name__}: {exc}",
-            "error_type": type(exc).__name__,
-            "message": str(exc),
-        },
+        status_code=503 if is_timeout else 500,
+        content=content,
     )
 
 
@@ -248,21 +280,44 @@ def list_reports(
     rating: Optional[str] = Query(default=None, description="Filter by BUY, HOLD, or SELL"),
     db: Any = Depends(get_db),
 ):
-    from sqlalchemy import or_
-    from models import Report
+    started = time.perf_counter()
 
-    query = db.query(Report)
-    if q and q.strip():
-        pattern = f"%{q.strip()}%"
-        query = query.filter(
-            or_(Report.ticker.ilike(pattern), Report.company_name.ilike(pattern))
+    def _query_reports():
+        from sqlalchemy import or_
+        from models import Report
+
+        query = db.query(Report)
+        if q and q.strip():
+            pattern = f"%{q.strip()}%"
+            query = query.filter(
+                or_(Report.ticker.ilike(pattern), Report.company_name.ilike(pattern))
+            )
+        if sector and sector.strip() and sector.strip().lower() != "all":
+            query = query.filter(Report.sector == sector.strip())
+        if rating and rating.strip() and rating.strip().upper() != "ALL":
+            query = query.filter(Report.rating == rating.strip().upper())
+
+        return query.order_by(Report.last_refreshed_at.desc()).all()
+
+    try:
+        reports = _run_with_timeout(
+            _query_reports,
+            timeout_seconds=DB_QUERY_TIMEOUT_SECONDS,
+            label="GET /api/reports database query",
         )
-    if sector and sector.strip() and sector.strip().lower() != "all":
-        query = query.filter(Report.sector == sector.strip())
-    if rating and rating.strip() and rating.strip().upper() != "ALL":
-        query = query.filter(Report.rating == rating.strip().upper())
+    except Exception as exc:
+        elapsed_ms = int((time.perf_counter() - started) * 1000)
+        is_timeout = isinstance(exc, TimeoutError) or "timeout" in type(exc).__name__.lower()
+        return JSONResponse(
+            status_code=503 if is_timeout else 500,
+            content={
+                "detail": f"{type(exc).__name__}: {exc}",
+                "error_type": type(exc).__name__,
+                "message": str(exc),
+                "elapsed_ms": elapsed_ms,
+            },
+        )
 
-    reports = query.order_by(Report.last_refreshed_at.desc()).all()
     return [
         ReportSummaryResponse(
             ticker=r.ticker,

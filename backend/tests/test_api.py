@@ -277,3 +277,14 @@ def test_serverless_database_config(monkeypatch):
     sqlite_kwargs = database.build_engine_kwargs("sqlite:///./research.db", serverless=False)
     assert sqlite_kwargs["connect_args"] == {"check_same_thread": False}
 
+
+def test_list_reports_timeout_returns_fast_503_json(client_and_session):
+    client, _ = client_and_session
+    with patch("main._run_with_timeout", side_effect=TimeoutError("DB query timed out after 10.0s")):
+        resp = client.get("/api/reports")
+    assert resp.status_code == 503
+    body = resp.json()
+    assert body["error_type"] == "TimeoutError"
+    assert isinstance(body["elapsed_ms"], int)
+    assert "timed out" in body["message"].lower()
+

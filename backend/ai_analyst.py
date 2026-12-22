@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 import os
+import queue
+import threading
 from typing import Any, Dict
 
 from google import genai
@@ -11,6 +13,8 @@ from pydantic import ValidationError
 from schemas import AICommentarySchema, FinancialDataPayload
 
 DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
+GEMINI_TIMEOUT_MS = 12_000
+GEMINI_HARD_TIMEOUT_SECONDS = 13.5
 
 
 def get_gemini_model() -> str:
@@ -86,9 +90,12 @@ def generate_ai_commentary(financial_data: FinancialDataPayload) -> AICommentary
         f"Data:{compact_json}"
     )
 
-    try:
-        client = genai.Client(api_key=api_key)
-        response = client.models.generate_content(
+    def _call_gemini():
+        client = genai.Client(
+            api_key=api_key,
+            http_options=types.HttpOptions(timeout=GEMINI_TIMEOUT_MS),
+        )
+        return client.models.generate_content(
             model=get_gemini_model(),
             contents=prompt,
             config=types.GenerateContentConfig(
@@ -99,11 +106,32 @@ def generate_ai_commentary(financial_data: FinancialDataPayload) -> AICommentary
                 temperature=0.2,
             ),
         )
-    except Exception as exc:
+
+    result_queue: queue.Queue[tuple[bool, Any]] = queue.Queue(maxsize=1)
+
+    def _worker() -> None:
+        try:
+            result_queue.put((True, _call_gemini()))
+        except BaseException as exc:  # noqa: BLE001
+            result_queue.put((False, exc))
+
+    thread = threading.Thread(target=_worker, daemon=True)
+    thread.start()
+    try:
+        ok, result = result_queue.get(timeout=GEMINI_HARD_TIMEOUT_SECONDS)
+    except queue.Empty as exc:
         raise AIAnalystError(
-            f"Gemini API request failed: {exc}",
-            status_code=502,
+            f"Gemini API request timed out after {GEMINI_HARD_TIMEOUT_SECONDS:.1f}s.",
+            status_code=504,
         ) from exc
+
+    if not ok:
+        raise AIAnalystError(
+            f"Gemini API request failed: {result}",
+            status_code=502,
+        ) from result
+
+    response = result
 
     raw_text = (getattr(response, "text", None) or "").strip()
     if not raw_text:
