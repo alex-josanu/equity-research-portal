@@ -30,7 +30,7 @@ load_dotenv()
 logger = logging.getLogger(__name__)
 
 REFRESH_COOLDOWN_SECONDS = 600  # 10 minutes
-DB_QUERY_TIMEOUT_SECONDS = 10.0
+DB_QUERY_TIMEOUT_SECONDS = 5.0
 _TICKER_PATTERN = re.compile(r"^[A-Z0-9.\-\^]{1,12}$")
 
 
@@ -279,7 +279,6 @@ def list_reports(
     q: Optional[str] = Query(default=None, description="Search by ticker or company name"),
     sector: Optional[str] = Query(default=None, description="Filter by sector"),
     rating: Optional[str] = Query(default=None, description="Filter by BUY, HOLD, or SELL"),
-    db: Any = Depends(get_db),
 ):
     started = time.perf_counter()
 
@@ -287,18 +286,27 @@ def list_reports(
         from sqlalchemy import or_
         from models import Report
 
-        query = db.query(Report)
-        if q and q.strip():
-            pattern = f"%{q.strip()}%"
-            query = query.filter(
-                or_(Report.ticker.ilike(pattern), Report.company_name.ilike(pattern))
-            )
-        if sector and sector.strip() and sector.strip().lower() != "all":
-            query = query.filter(Report.sector == sector.strip())
-        if rating and rating.strip() and rating.strip().upper() != "ALL":
-            query = query.filter(Report.rating == rating.strip().upper())
+        db_provider = app.dependency_overrides.get(get_db, get_db)
+        db_gen = db_provider()
+        db = next(db_gen)
+        try:
+            query = db.query(Report)
+            if q and q.strip():
+                pattern = f"%{q.strip()}%"
+                query = query.filter(
+                    or_(Report.ticker.ilike(pattern), Report.company_name.ilike(pattern))
+                )
+            if sector and sector.strip() and sector.strip().lower() != "all":
+                query = query.filter(Report.sector == sector.strip())
+            if rating and rating.strip() and rating.strip().upper() != "ALL":
+                query = query.filter(Report.rating == rating.strip().upper())
 
-        return query.order_by(Report.last_refreshed_at.desc()).all()
+            return query.order_by(Report.last_refreshed_at.desc()).all()
+        finally:
+            try:
+                next(db_gen)
+            except StopIteration:
+                pass
 
     try:
         reports = _run_with_timeout(

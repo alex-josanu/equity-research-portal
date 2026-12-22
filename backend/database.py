@@ -251,9 +251,7 @@ def init_db() -> None:
 
 
 def get_db() -> Generator[Session, None, None]:
-    """FastAPI dependency yielding a database session per request."""
-    if should_auto_create_tables():
-        init_db()
+    """FastAPI dependency yielding a database session per request without running DDL."""
     db = get_session_local()()
     try:
         yield db
