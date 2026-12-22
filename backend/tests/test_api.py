@@ -10,7 +10,7 @@ from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
 import main
-from database import Base, get_db
+from database import Base
 from financial_engine import TickerNotFoundError
 from models import Report, utc_now
 from schemas import (
@@ -122,7 +122,7 @@ def client_and_session():
         finally:
             db.close()
 
-    main.app.dependency_overrides[get_db] = override_get_db
+    main.app.dependency_overrides[main.get_db] = override_get_db
     with patch("main.init_db"):
         with TestClient(main.app) as client:
             yield client, TestingSessionLocal
@@ -134,7 +134,24 @@ def test_health_endpoint(client_and_session):
     client, _ = client_and_session
     resp = client.get("/api/health")
     assert resp.status_code == 200
-    assert resp.json() == {"status": "ok"}
+    body = resp.json()
+    assert body["status"] == "ok"
+    assert "python" in body
+    assert isinstance(body["database_url_configured"], bool)
+    assert isinstance(body["gemini_api_key_configured"], bool)
+
+
+def test_main_module_imports_lazily():
+    import subprocess
+    import sys
+
+    code = (
+        "import sys; import main; "
+        "heavy = [m for m in ('yfinance','pandas','google.genai','sqlalchemy','psycopg2') if m in sys.modules]; "
+        "assert not heavy, f'Unexpected eager imports: {heavy}'"
+    )
+    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr
 
 
 def test_database_first_caching_avoids_duplicate_gemini_calls(client_and_session):

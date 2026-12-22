@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+import os
 import re
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -399,6 +400,12 @@ def build_financial_payload(
 
 def fetch_and_calculate_financials(ticker: str) -> FinancialDataPayload:
     """Fetch live financial statements via yfinance and compute deterministic tear sheet data."""
+    if os.getenv("VERCEL") or os.getenv("VERCEL_ENV"):
+        try:
+            yf.set_tz_cache_location("/tmp/py-yfinance")
+        except Exception:
+            pass
+
     clean_ticker = normalize_ticker(ticker)
     yf_ticker = yf.Ticker(clean_ticker)
 

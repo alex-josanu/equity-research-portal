@@ -1,27 +1,19 @@
 from __future__ import annotations
 
+import logging
 import math
 import os
+import re
+import sys
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
-from typing import List, Optional
+from typing import Any, List, Optional
 
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from sqlalchemy import or_
-from sqlalchemy.orm import Session
 
-from ai_analyst import AIAnalystError, generate_ai_commentary
-from database import get_db, init_db
-from financial_engine import (
-    InvalidTickerError,
-    TickerNotFoundError,
-    fetch_and_calculate_financials,
-    normalize_ticker,
-)
-from models import Report, utc_now
 from schemas import (
     AICommentarySchema,
     FinancialDataPayload,
@@ -32,7 +24,50 @@ from schemas import (
 
 load_dotenv()
 
+logger = logging.getLogger(__name__)
+
 REFRESH_COOLDOWN_SECONDS = 600  # 10 minutes
+_TICKER_PATTERN = re.compile(r"^[A-Z0-9.\-\^]{1,12}$")
+
+
+def utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _normalize_ticker_fast(raw_ticker: str) -> str:
+    clean = (raw_ticker or "").strip().upper()
+    if not clean or not _TICKER_PATTERN.match(clean):
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid ticker symbol '{raw_ticker}'. Use 1-12 alphanumeric characters.",
+        )
+    return clean
+
+
+# Lazy wrappers keep module import lightweight so Vercel cold boots & /api/health
+# never touch SQLAlchemy, Postgres, yfinance, pandas, or google-genai.
+def init_db() -> None:
+    from database import init_db as _init_db
+
+    _init_db()
+
+
+def get_db():
+    from database import get_db as _get_db
+
+    yield from _get_db()
+
+
+def fetch_and_calculate_financials(ticker: str) -> FinancialDataPayload:
+    from financial_engine import fetch_and_calculate_financials as _fetch
+
+    return _fetch(ticker)
+
+
+def generate_ai_commentary(financial_data: FinancialDataPayload) -> AICommentarySchema:
+    from ai_analyst import generate_ai_commentary as _gen
+
+    return _gen(financial_data)
 
 
 def get_allowed_origins() -> List[str]:
@@ -56,7 +91,7 @@ def compute_cooldown_remaining(last_refreshed_at: datetime, now: Optional[dateti
     return int(math.ceil(remaining))
 
 
-def serialize_report_detail(report: Report, cached: bool) -> ReportDetailResponse:
+def serialize_report_detail(report: Any, cached: bool) -> ReportDetailResponse:
     return ReportDetailResponse(
         ticker=report.ticker,
         company_name=report.company_name,
@@ -81,20 +116,27 @@ def serialize_report_detail(report: Report, cached: bool) -> ReportDetailRespons
 
 def _generate_and_persist_report(
     ticker: str,
-    db: Session,
-    existing: Optional[Report] = None,
-) -> Report:
+    db: Any,
+    existing: Optional[Any] = None,
+) -> Any:
     try:
         financial_data = fetch_and_calculate_financials(ticker)
-    except InvalidTickerError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except TickerNotFoundError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except Exception as exc:
+        if type(exc).__name__ == "InvalidTickerError":
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if type(exc).__name__ == "TickerNotFoundError":
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        raise
 
     try:
         commentary = generate_ai_commentary(financial_data)
-    except AIAnalystError as exc:
-        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+    except Exception as exc:
+        if type(exc).__name__ == "AIAnalystError":
+            status_code = getattr(exc, "status_code", 502)
+            raise HTTPException(status_code=status_code, detail=str(exc)) from exc
+        raise
+
+    from models import Report
 
     now = utc_now()
     if existing is None:
@@ -154,7 +196,7 @@ def _cooldown_response(remaining: int) -> JSONResponse:
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    init_db()
+    # Do not fail ASGI startup on DB issues; table creation happens lazily on first DB request.
     yield
 
 
@@ -173,9 +215,30 @@ app.add_middleware(
 )
 
 
+@app.exception_handler(Exception)
+async def unhandled_exception_handler(_request, exc: Exception):
+    """Return structured JSON diagnostics instead of an opaque FUNCTION_INVOCATION_FAILED."""
+    logger.exception("Unhandled backend exception: %s", exc)
+    return JSONResponse(
+        status_code=500,
+        content={
+            "detail": f"{type(exc).__name__}: {exc}",
+            "error_type": type(exc).__name__,
+            "message": str(exc),
+        },
+    )
+
+
 @app.get("/api/health")
 def health_check():
-    return {"status": "ok"}
+    """Lightweight health check that never touches the database, yfinance, or Gemini."""
+    return {
+        "status": "ok",
+        "python": sys.version.split()[0],
+        "vercel": bool(os.getenv("VERCEL") or os.getenv("VERCEL_ENV")),
+        "database_url_configured": bool((os.getenv("DATABASE_URL") or "").strip()),
+        "gemini_api_key_configured": bool((os.getenv("GEMINI_API_KEY") or "").strip()),
+    }
 
 
 @app.get("/api/reports", response_model=List[ReportSummaryResponse])
@@ -183,8 +246,11 @@ def list_reports(
     q: Optional[str] = Query(default=None, description="Search by ticker or company name"),
     sector: Optional[str] = Query(default=None, description="Filter by sector"),
     rating: Optional[str] = Query(default=None, description="Filter by BUY, HOLD, or SELL"),
-    db: Session = Depends(get_db),
+    db: Any = Depends(get_db),
 ):
+    from sqlalchemy import or_
+    from models import Report
+
     query = db.query(Report)
     if q and q.strip():
         pattern = f"%{q.strip()}%"
@@ -222,13 +288,11 @@ def list_reports(
 def get_report(
     ticker: str,
     refresh: bool = Query(default=False),
-    db: Session = Depends(get_db),
+    db: Any = Depends(get_db),
 ):
-    try:
-        clean_ticker = normalize_ticker(ticker)
-    except InvalidTickerError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    from models import Report
 
+    clean_ticker = _normalize_ticker_fast(ticker)
     existing = db.query(Report).filter(Report.ticker == clean_ticker).first()
 
     # Database-first cache hit
@@ -248,13 +312,11 @@ def get_report(
 @app.post("/api/reports/generate", response_model=ReportDetailResponse)
 def generate_report(
     payload: GenerateReportRequest,
-    db: Session = Depends(get_db),
+    db: Any = Depends(get_db),
 ):
-    try:
-        clean_ticker = normalize_ticker(payload.ticker)
-    except InvalidTickerError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    from models import Report
 
+    clean_ticker = _normalize_ticker_fast(payload.ticker)
     existing = db.query(Report).filter(Report.ticker == clean_ticker).first()
 
     # Database-first check
@@ -273,13 +335,11 @@ def generate_report(
 @app.post("/api/reports/{ticker}/refresh", response_model=ReportDetailResponse)
 def refresh_report(
     ticker: str,
-    db: Session = Depends(get_db),
+    db: Any = Depends(get_db),
 ):
-    try:
-        clean_ticker = normalize_ticker(ticker)
-    except InvalidTickerError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    from models import Report
 
+    clean_ticker = _normalize_ticker_fast(ticker)
     existing = db.query(Report).filter(Report.ticker == clean_ticker).first()
     if existing is not None:
         remaining = compute_cooldown_remaining(existing.last_refreshed_at)
