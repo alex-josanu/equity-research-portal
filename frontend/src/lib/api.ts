@@ -110,9 +110,19 @@ export class ApiError extends Error {
   }
 }
 
-export const API_BASE_URL = (
-  process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000"
-).replace(/\/+$/, "");
+function resolveApiBaseUrl(): string {
+  const configured = (process.env.NEXT_PUBLIC_API_URL || "").trim();
+  if (configured) {
+    return configured.replace(/\/+$/, "");
+  }
+  // Use same-origin relative /api/* paths in production (Vercel Services).
+  if (process.env.NODE_ENV === "production") {
+    return "";
+  }
+  return "http://localhost:8000";
+}
+
+export const API_BASE_URL = resolveApiBaseUrl();
 
 async function parseError(res: Response): Promise<ApiError> {
   let detail = `Request failed (${res.status})`;

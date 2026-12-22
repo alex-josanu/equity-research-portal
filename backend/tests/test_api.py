@@ -235,3 +235,28 @@ def test_list_reports_filters(client_and_session):
     assert len(client.get("/api/reports?rating=BUY").json()) == 1
     assert client.get("/api/reports?sector=Healthcare").json()[0]["ticker"] == "UNH"
     assert client.get("/api/reports?q=United").json()[0]["ticker"] == "UNH"
+
+
+def test_serverless_database_config(monkeypatch):
+    from sqlalchemy.pool import NullPool
+    import database
+
+    monkeypatch.setenv("DATABASE_URL", "postgres://user:pass@host/db?sslmode=require")
+    assert database.get_database_url() == "postgresql://user:pass@host/db?sslmode=require"
+
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.setenv("VERCEL", "1")
+    assert database.get_database_url() == "sqlite:////tmp/research.db"
+
+    pg_serverless = database.build_engine_kwargs("postgresql://u:p@h/d", serverless=True)
+    assert pg_serverless["poolclass"] is NullPool
+    assert pg_serverless["pool_pre_ping"] is True
+
+    pg_standard = database.build_engine_kwargs("postgresql://u:p@h/d", serverless=False)
+    assert "poolclass" not in pg_standard
+    assert pg_standard["pool_size"] == 2
+    assert pg_standard["pool_pre_ping"] is True
+
+    sqlite_kwargs = database.build_engine_kwargs("sqlite:///./research.db", serverless=False)
+    assert sqlite_kwargs["connect_args"] == {"check_same_thread": False}
+
