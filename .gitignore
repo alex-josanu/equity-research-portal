@@ -1,0 +1,32 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+venv/
+.venv/
+env/
+.pytest_cache/
+*.db
+*.sqlite3
+
+# Node / Next.js
+frontend/node_modules/
+frontend/.next/
+frontend/out/
+frontend/.vercel/
+frontend/next-env.d.ts
+*.tsbuildinfo
+
+# Environment variables
+.env
+.env.local
+backend/.env
+frontend/.env
+frontend/.env.local
+
+# OS / Editors
+.DS_Store
+.vscode/
+.idea/
